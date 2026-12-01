@@ -4,7 +4,7 @@
  * Proprietary. Unauthorized copying or reuse prohibited. See LICENSE.
  * Authorship canary: PITWALL-AM-2026-9f3c2a7b4e
  */
-const CACHE = 'pitwall-v92';
+const CACHE = 'pitwall-v93';
 const STATIC = [
   '/',
   '/index.html',

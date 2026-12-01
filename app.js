@@ -125,6 +125,9 @@ const BASE_RESULTS = [
   // from Canada onward are merged from Supabase at load (mergeSupabaseRaceResults).
   {round:'5S', raceName:'Canadian Grand Prix Sprint', circuitId:'villeneuve', date:'2026-05-23',
    results:['russell','norris','antonelli','piastri','leclerc','hamilton','max_verstappen','lindblad','colapinto','sainz']},
+  // Belgian GP — no Race row in sessions for spa, so keep it here in case the results feed fails (Jolpica round 10).
+  {round:'10', raceName:'Belgian Grand Prix',        circuitId:'spa',         date:'2026-07-19',
+   results:['antonelli','leclerc','max_verstappen','hamilton','piastri','hadjar','norris','bortoleto','lindblad','colapinto']},
 ];
 
 /* ── The season. SEASON, BASE_UPCOMING, RACE_TIMES, SPRINT_CIRCUITS and OF1_LOC start as the
@@ -402,7 +405,7 @@ let sprintQualiGrid = [];   // sprint qualifying grid
 
 // App version shown in the header pill. Bump alongside the sw.js CACHE version
 // so the visible label never goes stale (it was hardcoded "1.47" before).
-const APP_VERSION = 'BETA 1.92';
+const APP_VERSION = 'BETA 1.93';
 
 /* ═══════════════════════════════════════════════
    USAGE COUNTS — anonymous, no cookies, nothing stored on the device.
