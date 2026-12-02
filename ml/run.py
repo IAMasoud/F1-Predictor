@@ -8,9 +8,11 @@ Each run works out what is due for the current weekend and does only that:
 Calls are saved to the private table ml_predictions (shown only in Pit Wall) through the
 ml_ingest / ml_score functions, which need ML_KEY. The site's AI is not touched.
 
-  python ml/run.py                 the scheduled run
-  python ml/run.py --dry --round 21   rebuild a past weekend exactly as it was known then, print, save nothing
-Env: SB_URL, SB_ANON (public anon key), ML_KEY (secret; not needed with --dry).
+  python ml/run.py                    do what is due now (with ML_STAY_MIN: also wait for the next call, see main)
+  python ml/run.py --dry --round 21   rebuild a past weekend exactly as it was known then, print, save nothing ("last" works too)
+  python ml/run.py --collect          only bring the history up to date
+  python ml/run.py --hand-over        only start a fresh run of the workflow (on GitHub)
+Env: SB_URL, SB_ANON (public anon key), ML_KEY (secret; not needed with --dry), ML_DATA, ML_STAY_MIN.
 """
 import json, os, sys, time, subprocess, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timezone
@@ -32,13 +34,25 @@ if not SB_ANON:  # the public anon key the site itself ships (admin.html); read-
 ML_KEY = os.environ.get('ML_KEY', '').strip()  # a pasted secret often carries a stray newline
 ARGS = sys.argv[1:]
 DRY = '--dry' in ARGS
-FORCE_ROUND = int(ARGS[ARGS.index('--round') + 1]) if '--round' in ARGS else None
+FORCE_ROUND = ARGS[ARGS.index('--round') + 1] if '--round' in ARGS else None   # a number, or "last"
+DATA = os.environ.get('ML_DATA') or os.path.join(HERE, 'data')
+CI = os.environ.get('GITHUB_ACTIONS') == 'true'
+# In the cloud a run may stay alive this many minutes to be there when the next call is due (0 = do what is due and stop).
+STAY = float(os.environ.get('ML_STAY_MIN') or 0) * 60
+STARTED = float(os.environ.get('ML_JOB_START') or time.time())   # the 6 hours GitHub gives count from the job's start
 UA = {'User-Agent': 'pitwall-ml/1.0'}
 MIN = 60.0
 
 
 def log(*a):
     print(datetime.now(timezone.utc).strftime('%H:%M:%S'), *a, flush=True)
+
+
+def flag(level, msg):
+    """shown on the run's page on GitHub, so a problem can be read without opening the log"""
+    log(msg)
+    if CI:
+        print(f'::{level} title=ML model::' + str(msg).replace('%', '%25').replace('\r', ' ').replace('\n', ' ')[:600], flush=True)
 
 
 def http(url, body=None, headers=None, timeout=40):
@@ -60,7 +74,9 @@ def try_http(url, tries=3, **kw):
         except Exception as e:  # network blips, 5xx
             if k == tries - 1:
                 log('request failed', url.split('?')[0], str(e)[:120])
-            time.sleep(3 * (k + 1))
+                break
+            asked = getattr(e, 'headers', None) and e.headers.get('Retry-After') or ''
+            time.sleep(max(3 * (k + 1), min(int(asked), 65) if asked.isdigit() else 0))
     return None
 
 
@@ -127,6 +143,36 @@ def session_table(year, name, date):
         if d.get('name_acronym'):
             rows.append((r['position'], d['name_acronym'], d.get('team_name', ''), best_time(r.get('duration'))))
     return rows or None
+
+
+def jolpica_quali(season, r):
+    """the same table from Jolpica, for when OpenF1 does not answer (it can refuse while a session is on)"""
+    def sec(t):
+        try:
+            m, x = t.split(':') if ':' in t else ('0', t)
+            return int(m) * 60 + float(x)
+        except (ValueError, AttributeError):
+            return np.nan
+    j = try_http(f"https://api.jolpi.ca/ergast/f1/{season}/{r['round']}/qualifying.json")
+    races = (((j or {}).get('MRData') or {}).get('RaceTable') or {}).get('Races') or []
+    rows = [(int(q['position']), q['Driver']['code'], '', best_time([sec(q.get(k)) for k in ('Q1', 'Q2', 'Q3')]))
+            for q in (races[0]['QualifyingResults'] if races else [])]
+    return rows if len(rows) >= 10 else None
+
+
+def weekend_table(season, r, key):
+    """FP1 or qualifying, kept on disk so the live stage still has it if the source refuses during the race"""
+    name, date = ('Practice 1', r.get('fp1Date')) if key == 'fp1' else ('Qualifying', r.get('qualiDate'))
+    if not date:
+        return None
+    p = os.path.join(DATA, f"weekend_{season}_{r['round']}_{key}.json")
+    rows = session_table(int(r['date'][:4]), name, date)
+    if rows and not DRY:
+        json.dump(rows, open(p, 'w'))
+        open(os.path.join(DATA, 'updated.txt'), 'w').write(key)   # so the workflow keeps it for the live run
+    if not rows and os.path.exists(p):
+        rows = [tuple(x) for x in json.load(open(p))]
+    return rows or (jolpica_quali(season, r) if key == 'quali' else None)
 
 
 def rain_forecast(r, H):
@@ -258,7 +304,11 @@ def save(season, r, stage, lap, top10, win, info):
     row = {'season': season, 'round': r['round'], 'circuit_id': r['circuitId'], 'stage': stage, 'lap': lap,
            'top10': top10, 'win': win, 'info': info}
     fav = max(win, key=win.get) if win else '-'
-    log(f"{stage}{' L' + str(lap) if lap else ''}: {' '.join(top10)} | P1 {win.get(top10[0])}% | favourite {fav} {win.get(fav)}%")
+    what = f"{stage}{' L' + str(lap) if lap else ''}"
+    if CI and not DRY:   # the repo is public and so is this log: the call itself is only in Pit Wall
+        log(what, 'saved')
+    else:
+        log(f"{what}: {' '.join(top10)} | P1 {win.get(top10[0])}% | favourite {fav} {win.get(fav)}%")
     if DRY:
         return
     rpc('ml_ingest', {'p_key': ML_KEY, 'p_rows': [row]})
@@ -271,7 +321,7 @@ def status(season):
         return rpc('ml_status', {'p_key': ML_KEY, 'p_season': season}) or []
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            log(f'the database refused ML_KEY (HTTP {e.code}): the GitHub secret does not match the key the database expects')
+            flag('error', f'the database refused ML_KEY (HTTP {e.code}): the GitHub secret does not match the key the database expects')
             sys.exit(1)
         raise
 
@@ -297,9 +347,20 @@ def score_due(season, races, st, now):
 
 
 def collect():
+    """the history the model learns from; a few minutes old is fine, and an old copy beats no call"""
+    try:
+        c = json.load(open(os.path.join(DATA, 'complete.json')))
+        if not c['missing'] and time.time() - c['at'] < 12 * 3600:
+            return
+    except (OSError, ValueError, KeyError):
+        pass
     log('downloading new data')
-    subprocess.run(['node', os.path.join(HERE, 'collect.mjs')], check=True)
-    open(os.path.join(os.environ.get('ML_DATA') or os.path.join(HERE, 'data'), '.updated'), 'w').write(str(time.time()))
+    if subprocess.run(['node', os.path.join(HERE, 'collect.mjs')]).returncode:
+        need = [f'jolpica_{k}_{y}.json' for y in range(2019, datetime.now(timezone.utc).year + 1) for k in ('results', 'quali')]
+        gone = [f for f in need if not os.path.exists(os.path.join(DATA, f))]
+        if gone:
+            raise RuntimeError(f'the history is not complete yet ({len(gone)} files missing); what came in is kept and the next run goes on')
+        flag('warning', 'could not refresh the data, using the copy from an earlier run')
 
 
 def live_loop(wk, season, r, df, have_laps, until):
@@ -324,41 +385,33 @@ def live_loop(wk, season, r, df, have_laps, until):
     log('live window over')
 
 
-def main():
-    if not DRY and len(ML_KEY) < 32:
-        log('ML_KEY is not set (GitHub: Settings > Secrets and variables > Actions), nothing to do'); return
-    S = load_season()
-    season, races = S['season'], S['races']
-    now = time.time()
-    st = status(season)
-    if not DRY:
-        score_due(season, races, st, now)
-    if FORCE_ROUND:
-        r = next(x for x in races if x['round'] == FORCE_ROUND)
-    else:
-        r = next((x for x in races if times(x)['race_end'] + 4 * 3600 > now), None)
-    if not r:
-        log('season over'); return
-    t = times(r)
-    have = {(x['stage'], x['lap']) for x in st if x['round'] == r['round']}
+def hand_over():
+    """start a fresh run of this workflow (a run lives 6 hours at most); GitHub allows this with the run's own token"""
+    http(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/ml.yml/dispatches", body={'ref': 'main'},
+         headers={'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'], 'Accept': 'application/vnd.github+json'})
+    log('handed over to a new run')
+
+
+def work(season, r, n_rounds, t, have, now):
+    """make the calls that are due. -> True when one is due but the session's results are not out yet"""
     pre_due = DRY or (t['fp1_end'] + 20 * MIN <= now < t['quali'] and ('beforeQuali', 0) not in have)
     quali_due = DRY or (t['quali_end'] + 15 * MIN <= now < t['race'] and ('afterQuali', 0) not in have)
     live_due = DRY or (t['race'] - 45 * MIN <= now < t['race_end'] + 75 * MIN)
     log(f"{season} round {r['round']} {r['circuitId']}: pre {pre_due} quali {quali_due} live {live_due}")
     if not (pre_due or quali_due or live_due):
-        return
-    year = int(r['date'][:4])
-    fp1 = session_table(year, 'Practice 1', r.get('fp1Date')) if r.get('fp1Date') else None
-    quali = session_table(year, 'Qualifying', r.get('qualiDate')) if (quali_due or live_due) else None
+        return False
+    early = False
+    fp1 = weekend_table(season, r, 'fp1')
+    quali = weekend_table(season, r, 'quali') if (quali_due or live_due) else None
     if pre_due and not fp1 and not DRY and now < t['quali'] - 90 * MIN:
-        log('FP1 results not out yet, trying again next run'); pre_due = False
+        log('FP1 results not out yet'); pre_due = False; early = True
     if quali_due and not quali:
-        log('qualifying results not out yet'); quali_due = False
+        log('qualifying results not out yet'); quali_due = False; early = True
     if not (pre_due or quali_due or live_due):
-        return
+        return early
     if not DRY:
         collect()
-    wk = Weekend(season, r, len(races), need_live=live_due)
+    wk = Weekend(season, r, n_rounds, need_live=live_due)
     p_rain, src = rain_forecast(r, wk.H)
     info = {'rain': round(p_rain, 2), 'rain_source': src, 'fp1': bool(fp1), 'quali': bool(quali)}
     if pre_due:
@@ -370,7 +423,68 @@ def main():
     if live_due:
         df = wk.frame(fp1, quali)
         live_loop(wk, season, r, df, [x[1] for x in have if x[0] == 'live'], t['race_end'] + 75 * MIN)
+    return early
+
+
+def next_due(t, have, now):
+    """(when, how long a run needs for it, how far ahead it is worth waiting) of this weekend's next call, or None"""
+    live_start, live_end = t['race'] - 45 * MIN, t['race_end'] + 75 * MIN
+    out = []
+    if ('beforeQuali', 0) not in have and now < t['quali']:
+        out.append((max(now, t['fp1_end'] + 20 * MIN), 25 * MIN, 2 * 3600))   # any run in the next day can do it
+    if ('afterQuali', 0) not in have and now < t['race']:
+        out.append((max(now, t['quali_end'] + 15 * MIN), 25 * MIN, 12 * 3600))
+    if now < live_end:
+        out.append((max(now, live_start), live_end - max(now, live_start) + 5 * MIN, 12 * 3600))
+    return min(out) if out else None
+
+
+def main():
+    if '--hand-over' in ARGS:
+        return hand_over()
+    if '--collect' in ARGS:
+        return collect()
+    if not DRY and len(ML_KEY) < 32:
+        flag('error', 'ML_KEY is not set (GitHub: Settings > Secrets and variables > Actions), nothing to do'); return
+    S = load_season()
+    season, races = S['season'], S['races']
+    while True:
+        now = time.time()
+        st = status(season)
+        if not DRY:
+            score_due(season, races, st, now)
+        if FORCE_ROUND == 'last':
+            r = [x for x in races if times(x)['race_end'] + 6 * 3600 < now][-1]
+        elif FORCE_ROUND:
+            r = next(x for x in races if x['round'] == int(FORCE_ROUND))
+        else:
+            r = next((x for x in races if times(x)['race_end'] + 4 * 3600 > now), None)
+        if not r:
+            log('season over'); return
+        t = times(r)
+        early = work(season, r, len(races), t, {(x['stage'], x['lap']) for x in st if x['round'] == r['round']}, now)
+        if DRY or not STAY or now >= t['race'] - 45 * MIN:   # after the live stage there is nothing left this weekend
+            return
+        # GitHub starts the schedule only every 7 to 14 hours, so a run that finds a call coming up waits for it.
+        # One that would be cut off half way (the live stage takes 4 hours) hands over to a fresh run right on time.
+        now = time.time()
+        due = next_due(t, {(x['stage'], x['lap']) for x in status(season) if x['round'] == r['round']}, now)
+        if not due or due[0] - now > due[2]:
+            log('nothing due soon'); return
+        when, need = (now + 10 * MIN, due[1]) if early else due[:2]
+        end = STARTED + STAY
+        here = when + need <= end
+        log(f"next call in {(when - now) / 60:.0f} min, {'waiting' if here else 'waiting, then a new run takes over'}")
+        time.sleep(max(1.0, min(when, end if here else end - 5 * MIN) - now))
+        if not here:
+            return hand_over()
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        flag('error', f'{type(e).__name__}: {e}')
+        sys.exit(1)

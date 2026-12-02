@@ -1,12 +1,17 @@
 name: ML model
 
 # The ML model on real race weekends (ml/run.py): a call after FP1, after qualifying and every lap of
-# the race, saved privately for Pit Wall; Monday scores the race. Every run checks the calendar and
-# exits within a minute when nothing is due. The site's AI is not touched.
+# the race, saved privately for Pit Wall; after the weekend the race is scored. The site's AI is not touched.
+# GitHub starts a schedule late or not at all, so a run that finds a call coming up in the next 12 hours
+# waits for it (and hands over to a fresh run when it would not live long enough for the whole race).
+# The log is public: it says that a call was saved, never what it was.
 on:
   schedule:
-    - cron: '7,37 * * * 5,6,0'   # every 30 min, Friday to Sunday (UTC)
+    - cron: '7,37 * * * 5,6,0'   # Friday to Sunday (UTC)
     - cron: '15 6,18 * * 1'      # Monday: score the weekend
+  push:                          # a change here is tried out on the last race, then a normal run starts
+    branches: [main]
+    paths: ['ml/**', '.github/workflows/ml.yml']
   workflow_dispatch:
     inputs:
       dry_round:
@@ -14,20 +19,27 @@ on:
         required: false
         default: ''
 
+# One at a time; a newer run waits for the one that is going.
 concurrency:
   group: ml-model
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: write   # only to start the next run of this workflow
+
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 355
     env:
       SB_URL: https://zeqxzyisqwemqsvspbyj.supabase.co
       ML_KEY: ${{ secrets.ML_KEY }}
       ML_DATA: ${{ github.workspace }}/ml-data
-      DRY_ROUND: ${{ inputs.dry_round }}
+      GITHUB_TOKEN: ${{ github.token }}
+      DRY_ROUND: ${{ github.event_name == 'push' && 'last' || inputs.dry_round }}
     steps:
+      - run: echo "ML_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -43,19 +55,34 @@ jobs:
           path: ml-data
           key: ml-data-${{ github.run_id }}
           restore-keys: ml-data-
-      - name: Run the model
+      # From nothing this takes about 15 minutes. What came in is kept even when a source gives up half way.
+      - name: Bring the history up to date
+        id: history
+        continue-on-error: true
         run: |
-          rm -f ml-data/.updated
-          if [ -n "$DRY_ROUND" ]; then
-            case "$DRY_ROUND" in (*[!0-9]*) echo "round must be a number"; exit 1;; esac
-            node ml/collect.mjs && touch ml-data/.updated
-            python ml/run.py --dry --round "$DRY_ROUND"
-          else
-            python ml/run.py
-          fi
-      - name: Keep the downloaded data for next time
-        if: always() && hashFiles('ml-data/.updated') != ''
+          mkdir -p ml-data && rm -f ml-data/updated.txt
+          python ml/run.py --collect
+      - name: Keep the history for next time
+        if: always() && hashFiles('ml-data/updated.txt') != ''
         uses: actions/cache/save@v4
         with:
           path: ml-data
-          key: ml-data-${{ github.run_id }}
+          key: ml-data-${{ github.run_id }}-${{ github.run_attempt }}-history
+      - name: Run the model
+        run: |
+          rm -f ml-data/updated.txt
+          if [ -n "$DRY_ROUND" ]; then
+            case "$DRY_ROUND" in (last) ;; (*[!0-9]*) echo "round must be a number"; exit 1;; esac
+            python ml/run.py --dry --round "$DRY_ROUND"
+          else
+            ML_STAY_MIN=345 python ml/run.py
+          fi
+      - name: Start a normal run after a change
+        if: github.event_name == 'push'
+        run: python ml/run.py --hand-over
+      - name: Keep the weekend's data for the next run
+        if: always() && hashFiles('ml-data/updated.txt') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ml-data
+          key: ml-data-${{ github.run_id }}-${{ github.run_attempt }}-weekend
