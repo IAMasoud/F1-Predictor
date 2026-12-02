@@ -209,7 +209,9 @@ function initSeason(){
       SEASON = season;
       SEASON_RACES = Object.fromEntries(races.map(r => [r.circuitId, r]));
       const baseDone = new Set(BASE_RESULTS.filter(r => !String(r.round).endsWith('S')).map(r => +r.round));
-      BASE_UPCOMING.splice(0, BASE_UPCOMING.length, ...races.filter(r => !baseDone.has(r.round)).map(r => ({
+      // Rounds on the built-in list stay on it even when their result is built in too (Belgium), so Predict can still open them.
+      const listed = new Set(BASE_UPCOMING.map(r => r.round));
+      BASE_UPCOMING.splice(0, BASE_UPCOMING.length, ...races.filter(r => !baseDone.has(r.round) || listed.has(r.round)).map(r => ({
         round:r.round, name:r.name, circuitId:r.circuitId, country:r.country, date:r.date,
         circuit:r.circuit, type:r.type, ...(r.sprint ? { sprint:true } : {}),
       })));
@@ -405,7 +407,7 @@ let sprintQualiGrid = [];   // sprint qualifying grid
 
 // App version shown in the header pill. Bump alongside the sw.js CACHE version
 // so the visible label never goes stale (it was hardcoded "1.47" before).
-const APP_VERSION = 'BETA 1.93';
+const APP_VERSION = 'BETA 1.94';
 
 /* ═══════════════════════════════════════════════
    USAGE COUNTS — anonymous, no cookies, nothing stored on the device.
