@@ -1,0 +1,49 @@
+name: Daily look
+
+# Once a day the live site is opened in a real browser, on a phone and on a computer, and every screen is
+# checked (.github/look/look.mjs). It only looks: nothing is changed, and the visit is not counted.
+# The result is saved for the 06:00 UTC scan, which shows it in Pit Wall and tells the owner about a new problem.
+on:
+  schedule:
+    - cron: '23 2 * * *'     # GitHub is often hours late; this leaves time before the scan
+  push:
+    branches: [main]
+    paths: ['.github/look/**', '.github/workflows/look.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: look
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SB_URL: https://zeqxzyisqwemqsvspbyj.supabase.co
+      ML_KEY: ${{ secrets.ML_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Get a browser
+        working-directory: .github/look
+        run: |
+          npm install --no-save --no-package-lock playwright@1.65.2
+          npx playwright install --with-deps chromium
+      - name: Look at every screen
+        run: |
+          # the public key the site itself ships
+          export SB_ANON="$(sed -n "s/.*const SB_ANON = '\([^']*\)'.*/\1/p" admin.html | head -1)"
+          node .github/look/look.mjs
+      - name: Keep the screenshots for a few days
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: look-shots
+          retention-days: 5

@@ -238,6 +238,27 @@ async function scan() {
     return { ok: rows.length < 2, detail: `${rows.length} in 24 h: ${top.join('; ')}` };
   });
 
+  // GitHub opens every screen in a real browser once a day (.github/workflows/look.yml) and saves what it saw.
+  await check('Every screen works in a real browser', async () => {
+    const row = (await db('look_runs?select=ts,ok,version,problems&order=ts.desc&limit=1'))?.[0];
+    if (!row) return { detail: 'the first look is still to come' };
+    const h = Math.round((now - Date.parse(row.ts)) / HOUR);
+    // GitHub can be many hours late; two days without a look means the job has stopped (it does after 60 quiet days)
+    if (h > 50) return { ok: false, detail: `the last look was ${Math.round(h / 24)} days ago; the Daily look job on GitHub has stopped` };
+    const p: string[] = row.problems || [];
+    return row.ok ? { detail: `all fine ${h} h ago (${row.version || 'version unknown'})` }
+      : { ok: false, detail: `${p.length} problem${p.length === 1 ? '' : 's'}: ${p.slice(0, 3).join('; ')}`.slice(0, 400) };
+  });
+  // The ML model runs on GitHub too: by the morning after, its call after qualifying should be in.
+  if (live) {
+    await check(`${live.name}: the ML model's call is in`, async () => {
+      const due = dueAt('afterQuali', live) + 5 * HOUR;
+      if (!(now > due)) return { detail: 'not due yet' };
+      const rows = await db(`ml_predictions?season=eq.${season}&round=eq.${live.round}&stage=eq.afterQuali&select=id&limit=1`);
+      return rows?.length ? { detail: 'saved after qualifying' } : { ok: false, detail: 'no call after qualifying; see the ML model job on GitHub' };
+    });
+  }
+
   // Live timing runs in Supabase (edge function `live`) during every session: each session that
   // ended in the last day should have positions saved from F1's live feed while it ran.
   await check('Live timing runs in the cloud', async () => {
