@@ -53,12 +53,17 @@ async function saveRow(type, row){
 async function refreshPredictionsCache(){
   // Pull up to 200 snapshots — enough to cover full season × stages × race/sprint variants
   // Post-race ('final') snapshots were made after the result was known, so they never count.
-  cachedPredictions = (await sbGet('predictions?select=*&stage=neq.final&order=created_at.desc&limit=200')) || [];
+  const rows = (await sbGet('predictions?select=*&stage=neq.final&order=created_at.desc&limit=200')) || [];
+  const sig = list => list.map(p => `${p.id}:${p.accuracy}`).join();
+  const changed = rows.length > 0 && sig(rows) !== sig(cachedPredictions);
+  if(rows.length) cachedPredictions = rows;   // a read that fails comes back empty: keep what we have
   predictionsLoaded = true;
   if(cachedPredictions && cachedPredictions.length > 0){
     if(typeof unlockArchTab === 'function') unlockArchTab();
   }
   if(typeof renderLightsOut === 'function') renderLightsOut();
+  // On a slow connection they arrive after the open screen was drawn: draw it again (Predict and Live look after themselves).
+  if(changed && !['pred', 'live'].includes(document.body.dataset.screen)) window.scrOnData?.();
 }
 /* ═══════════════════════════════════════════════
    BASELINE DATA — Real 2026 season
@@ -407,7 +412,7 @@ let sprintQualiGrid = [];   // sprint qualifying grid
 
 // App version shown in the header pill. Bump alongside the sw.js CACHE version
 // so the visible label never goes stale (it was hardcoded "1.47" before).
-const APP_VERSION = 'BETA 1.94';
+const APP_VERSION = 'BETA 1.95';
 
 /* ═══════════════════════════════════════════════
    USAGE COUNTS — anonymous, no cookies, nothing stored on the device.

@@ -473,8 +473,11 @@ function scrRealityRender(){
   if(!gps.length){ el.innerHTML = '<div class="empty"><b>No races finished yet.</b><p>The comparison appears after the first race.</p></div>'; return; }
   const sel = loSelectedRace();
   const selDone = sel && gps.find(r => r.circuitId === sel.circuitId && String(r.round) === String(sel.round));
-  if(SCR.reality == null || (selDone && SCR.realityFor !== `${sel.circuitId}-${sel.round}`)){
+  // Opens on the latest race. Results come in after the first draw, so a race we chose ourselves moves along with them;
+  // one the visitor chose stays.
+  if(SCR.reality == null || (selDone && SCR.realityFor !== `${sel.circuitId}-${sel.round}`) || (!selDone && SCR.reality === SCR.realityAuto)){
     SCR.reality = selDone ? +selDone.round : +gps[0].round;
+    SCR.realityAuto = selDone ? null : SCR.reality;
     SCR.realityFor = sel ? `${sel.circuitId}-${sel.round}` : '';
   }
   const r = gps.find(x => +x.round === SCR.reality) || gps[0];
