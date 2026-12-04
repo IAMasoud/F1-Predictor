@@ -339,14 +339,20 @@ export default async function handler(req, res) {
   if (!preview && !BREVO_KEY) return res.status(500).json({ error: 'BREVO_API_KEY not set' });
 
   if (req.query?.check === '1') {
-    try {
-      const r = await fetch('https://api.brevo.com/v3/account', { headers: { 'api-key': BREVO_KEY, Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
-      if (r.ok) return res.status(200).json({ ok: true });
-      const m = String((await r.json().catch(() => ({})))?.message || '').trim();
-      const ip = (m.match(/\d{1,3}(?:\.\d{1,3}){3}/) || [])[0];
-      const error = /unrecognised IP/i.test(m) ? `Brevo blocked our server's IP address${ip ? ` ${ip}` : ''} (${r.status})` : m ? `Brevo: ${m.slice(0, 80)} (${r.status})` : `Brevo answered ${r.status}`;
-      return res.status(200).json({ ok: false, error });
-    } catch (e) { return res.status(200).json({ ok: false, error: `Brevo did not answer (${e.name === 'TimeoutError' ? 'timed out' : e.message})` }); }
+    // Brevo's account page sometimes breaks while emails still go out, so a 5xx or no answer gets a second
+    // opinion from another page that needs the key. Both tries fit inside the scan's 15 s limit.
+    let error = '';
+    for (const page of ['account', 'senders']) {
+      try {
+        const r = await fetch(`https://api.brevo.com/v3/${page}`, { headers: { 'api-key': BREVO_KEY, Accept: 'application/json' }, signal: AbortSignal.timeout(6000) });
+        if (r.ok) return res.status(200).json({ ok: true });
+        const m = String((await r.json().catch(() => ({})))?.message || '').trim();
+        const ip = (m.match(/\d{1,3}(?:\.\d{1,3}){3}/) || [])[0];
+        error = /unrecognised IP/i.test(m) ? `Brevo blocked our server's IP address${ip ? ` ${ip}` : ''} (${r.status})` : m ? `Brevo: ${m.slice(0, 80)} (${r.status})` : `Brevo answered ${r.status}`;
+        if (r.status < 500) break; // a clear no, such as a bad key
+      } catch (e) { error = `Brevo did not answer (${e.name === 'TimeoutError' ? 'timed out' : e.message})`; }
+    }
+    return res.status(200).json({ ok: false, error });
   }
 
   if (req.query?.mode === 'live') return liveEmail(req, res, { body, preview, test, force, BREVO_KEY, SB_URL, SB_KEY, FROM_EMAIL, FROM_NAME });
